@@ -1,6 +1,6 @@
 """交接演练编排：把 Deployment 的 spec.replicas 从旧 GitOps 控制器移交给新控制器。
 
-每轮（round）按固定顺序推进五个阶段：
+每轮（round）按固定顺序推进五个 SSA 阶段，再加一步滚动更新：
 
 1. 新端 reconcile：apply 目标副本数（force 与否由配置决定）。逾期后新端退出交接。
 2. 旧端发布（可选）：一次发布可同时声明镜像和副本数；改到他方管理的值时整次拒绝。
@@ -9,12 +9,15 @@
 4. 接管判定：新端独管 spec.replicas 且目标值生效，记接管完成轮次。
 5. 逾期处理：到最晚接管轮次仍未完成，则撤掉新端在交接中取得的共有权，
    旧端恢复独管，旧端已生效的发布（镜像、副本数）保留。
+6. 滚动更新：按本轮 **SSA 生效的镜像与副本数** 推进 Pod 机群（见 app/rollout.py），
+   记录各镜像总数/就绪数、该轮峰值与换完轮次。
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .rollout import ROLLOUT_ORDERS, SURGE_FIRST, PodFleet
 from .ssa import DEFAULT_REPLICAS, IMAGE, REPLICAS, SSAEngine
 
 OLD = "old-gitops"
@@ -30,10 +33,24 @@ class DrillConfig:
     takeover_deadline_round: int = 6  # 最晚接管轮次
     force_allowed: bool = False      # 是否允许新端强制接管
     initial_image: str = "app:v1"    # 初始镜像（旧端在管）
+    max_pods: int = 6                # Pod 总量上限（须 >= current_replicas；启动中的 Pod 也占容量）
+    min_ready: int = 2               # 摘除就绪 Pod 后的就绪下限（目标副本数更低时按目标算）
+    rollout_order: str = SURGE_FIRST  # surge_first：先启动新版；scale_down_first：先缩减旧版
 
 
 class Drill:
     def __init__(self, config: DrillConfig) -> None:
+        if config.rollout_order not in ROLLOUT_ORDERS:
+            raise ValueError(
+                f"rollout_order 必须是 {list(ROLLOUT_ORDERS)} 之一，收到 {config.rollout_order!r}"
+            )
+        if config.min_ready < 0:
+            raise ValueError("min_ready 不能为负")
+        if config.max_pods < config.current_replicas:
+            raise ValueError(
+                f"max_pods 至少覆盖初始副本数：max_pods={config.max_pods}，"
+                f"current_replicas={config.current_replicas}"
+            )
         self.config = config
         self.engine = SSAEngine()
         self.round = 0
@@ -41,8 +58,21 @@ class Drill:
         self.timed_out = False
         self.old_exit_actual_round: int | None = None
         self.history: list[dict[str, Any]] = []
-        # 初始状态：旧 GitOps 控制器管理镜像和副本数
+        # 初始状态：旧 GitOps 控制器管理镜像和副本数；初始副本全部就绪
         self.engine.apply(OLD, {IMAGE: config.initial_image, REPLICAS: config.current_replicas})
+        self.fleet = PodFleet(
+            initial_image=config.initial_image,
+            initial_replicas=config.current_replicas,
+            max_pods=config.max_pods,
+            min_ready=config.min_ready,
+        )
+        self.rollout_complete_round: int | None = None
+        self._rollout_target: tuple[str, int] | None = None
+        self.last_rollout: dict[str, Any] | None = None
+        # 初始副本均已就绪：若初始生效值即已满足换版条件，完成轮次记为第 0 轮
+        if self.fleet.is_complete(config.initial_image, config.current_replicas):
+            self.rollout_complete_round = 0
+            self._rollout_target = (config.initial_image, config.current_replicas)
 
     # ------------------------------------------------------------------ 属性
     @property
@@ -66,6 +96,7 @@ class Drill:
         r = self.round
         cfg = self.config
         events: list[dict[str, Any]] = []
+        newly_ready = self.fleet.tick(r)
 
         # 阶段 1：新端 reconcile（逾期后新端已退出交接，不再 apply）
         if not self.timed_out:
@@ -176,6 +207,44 @@ class Drill:
                 ),
             })
 
+        # 阶段 6：滚动更新 —— 目标取本轮 SSA 生效的镜像与副本数。
+        # 被原子拒绝的发布不会改变生效值，因此不会成为滚更目标。
+        eff_image = self.engine.effective(IMAGE)
+        eff_target = self.engine.effective(REPLICAS, DEFAULT_REPLICAS)
+        if (eff_image, eff_target) != self._rollout_target:
+            # 目标变了（滚动途中改镜像或副本数）：旧目标作废，需要重新换完
+            self._rollout_target = (eff_image, eff_target)
+            self.rollout_complete_round = None
+        rollout = self.fleet.reconcile(
+            image=eff_image,
+            target_replicas=eff_target,
+            order=cfg.rollout_order,
+            round_no=r,
+        )
+        just_completed = rollout["complete"] and self.rollout_complete_round is None
+        if just_completed:
+            self.rollout_complete_round = r
+        rollout["completed_round"] = self.rollout_complete_round
+        rollout["just_completed"] = just_completed
+        rollout["newly_ready"] = newly_ready
+        self.last_rollout = rollout
+        events.append({
+            "actor": DRILL,
+            "action": "rollout",
+            "target_image": eff_image,
+            "target_replicas": eff_target,
+            "created": rollout["created"],
+            "deleted": rollout["deleted"],
+            "total": rollout["total"],
+            "ready": rollout["ready"],
+            "round_peak": rollout["round_peak"],
+            "total_peak": rollout["total_peak"],
+            "by_image": rollout["by_image"],
+            "complete": rollout["complete"],
+            "completed_round": self.rollout_complete_round,
+            "blocked_reason": rollout["blocked_reason"],
+        })
+
         # 不变量检查：副本数字段必须始终有人在管
         if not self.engine.owners_of(REPLICAS):
             events.append({
@@ -185,17 +254,39 @@ class Drill:
             })
 
         record = {"round": r, "events": events, **self.snapshot()}
+        # 本轮滚更明细覆盖快照中的汇总（同一 key）
+        record["rollout"] = rollout
+        record["pods"] = self.fleet.snapshot(eff_image, eff_target)
         self.history.append(record)
         return record
 
     # ------------------------------------------------------------------ 快照
     def snapshot(self) -> dict[str, Any]:
         cfg = self.config
+        eff_image = self.engine.effective(IMAGE)
+        eff_target = self.engine.effective(REPLICAS, DEFAULT_REPLICAS)
+        fleet = self.fleet.snapshot(eff_image, eff_target)
+        rollout = {
+            "target_image": eff_image,
+            "target_replicas": eff_target,
+            "complete": self.fleet.is_complete(eff_image, eff_target),
+            "completed_round": self.rollout_complete_round,
+            "total_peak": self.fleet.total_peak,
+            "order": cfg.rollout_order,
+            "max_pods": cfg.max_pods,
+            "min_ready": cfg.min_ready,
+            "ready_floor": fleet["ready_floor"],
+            "by_image": fleet["by_image"],
+            "blocked_reason": (
+                None if self.fleet.is_complete(eff_image, eff_target)
+                else self._current_blocked_reason(eff_image, eff_target)
+            ),
+        }
         return {
             "round": self.round,
             "spec": {
-                "image": self.engine.effective(IMAGE),
-                "replicas": self.engine.effective(REPLICAS, DEFAULT_REPLICAS),
+                "image": eff_image,
+                "replicas": eff_target,
             },
             "owners": {f: sorted(o) for f, o in sorted(self.engine.owners.items())},
             "manifests": {m: dict(mf) for m, mf in sorted(self.engine.manifests.items())},
@@ -209,8 +300,18 @@ class Drill:
                 "exited": self.old_exited,
             },
             "replicas_managed": bool(self.engine.owners_of(REPLICAS)),
+            "rollout": rollout,
+            "pods": fleet,
             "config": asdict(cfg),
         }
+
+    def _current_blocked_reason(self, image: str, target: int) -> str:
+        """未换完的原因；优先用本轮真实施加过的动作给出的原因。"""
+        if self.last_rollout is not None and self.last_rollout.get("blocked_reason"):
+            return self.last_rollout["blocked_reason"]
+        return self.fleet.blocked_reason(
+            image, target, self.fleet.target_ready_floor(target)
+        )
 
     def takeover_summary(self) -> dict[str, Any]:
         cfg = self.config
